@@ -1,5 +1,6 @@
 import csv
 import math 
+import time
 import requests
 from jinja2 import Environment, FileSystemLoader
 
@@ -81,25 +82,51 @@ class IssueManager:
     @staticmethod
     def extract_issues_by_user(user, session, labels="good first issue"):
         """
-        Uses GitHub Search API to find all issues with defined labels
-        for a specific user/organization.
+        Uses GitHub Search API to find open issues with a specified label
+        for a user or organization, up to GitHub's per-search result limit.
         """
-        issues = []
-        search_url = f"https://api.github.com/search/issues?q=user:{user}+label:\"{labels}\"+state:open+is:issue&per_page=100"
+        issues_per_page = 100
+        max_results = 1000
+        search_url = (
+            f'https://api.github.com/search/issues?q=user:{user}+label:"{labels}"'
+            f'+state:open+is:issue+no:assignee&per_page={issues_per_page}'
+        )
+
+        logging.info(f"Searching issues with URL: {search_url}")
+
+        client = APIClient()
+        resp_json = client.make_request(f"{search_url}&page=1", session)
+
+        if not isinstance(resp_json, dict):
+            logging.error("Invalid response received from GitHub API")
+            return []
+
+        items = list(resp_json.get('items', []))
+        total_count = resp_json.get('total_count', 0)
+        if total_count > max_results:
+            logging.warning(
+                "%s: Search reported %d issues, but GitHub limits each search to %d results",
+                user, total_count, max_results,
+            )
+
+        number_of_pages = Utils.divide_and_round_up(
+            min(total_count, max_results), issues_per_page
+        )
+        for page in range(2, number_of_pages + 1):
+            resp_json = client.make_request(f"{search_url}&page={page}", session)
+            if not isinstance(resp_json, dict):
+                logging.error(
+                    "%s: Invalid response from GitHub API for issue search page %d", user, page
+                )
+                break
+            items.extend(resp_json.get('items', []))
+
+
+        logging.info(f"{user}: Found {len(items)} issues out of {total_count} total")
+
+        return items
+
         
-        resp_json = APIClient().make_request(search_url, session)
-        try:
-            # Search API returns total_count and items
-            items = resp_json.get('items', [])
-            # We don't have the language here, so we return raw issues
-            # We will map the language in update_issues.py
-            issues = items
-        except Exception as error:
-            logging.info(f"Error fetching issues for {user}: {error}")
-            
-        return issues
-
-
 class TemplateManager:
     @staticmethod
     def format_response(issues: list) -> list:
@@ -214,15 +241,70 @@ class Utils:
         return list_of_lists
     
 class APIClient:
+    MAX_RATE_LIMIT_RETRIES = 3
+
+    @staticmethod
+    def _rate_limit_delay(response):
+        """Return the minimum retry delay, or None for other HTTP errors."""
+        if response.status_code not in (403, 429):
+            return None
+
+        retry_after = response.headers.get("Retry-After")
+        quota_exhausted = response.headers.get("X-RateLimit-Remaining") == "0"
+        if (
+            response.status_code == 403
+            and retry_after is None
+            and not quota_exhausted
+            and "rate limit" not in response.text.lower()
+        ):
+            return None
+
+        if retry_after is not None:
+            try:
+                delay = int(retry_after)
+            except ValueError:
+                pass
+            else:
+                if delay >= 0:
+                    return delay
+
+        if quota_exhausted:
+            try:
+                reset_at = int(response.headers.get("X-RateLimit-Reset", ""))
+            except ValueError:
+                pass
+            else:
+                # Allow for the runner's clock being slightly ahead of GitHub's.
+                return max(reset_at - time.time(), 0) + 1
+
+        return 60
+
     @staticmethod
     def make_request(url, session):
-        try:
-            resp = session.get(url)
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.HTTPError as error:
-            raise APIError(resp.status_code, resp.text) from error
-        except Exception as error:
-            logging.error(f'Another error occurred: {error}')
-            raise
+        previous_delay = 0
+        for attempt in range(APIClient.MAX_RATE_LIMIT_RETRIES + 1):
+            response = None
+            try:
+                response = session.get(url)
+                response.raise_for_status()
+                return response.json()
+            except requests.exceptions.HTTPError as error:
+                if error.response is not None:
+                    response = error.response
+                if response is None:
+                    raise
+                if attempt == APIClient.MAX_RATE_LIMIT_RETRIES:
+                    raise APIError(response.status_code, response.text) from error
+
+                delay = APIClient._rate_limit_delay(response)
+                if delay is None:
+                    raise APIError(response.status_code, response.text) from error
+                if attempt:
+                    delay = max(delay, 2 * max(previous_delay, 1))
+                logging.warning("GitHub rate limit reached. Retrying in %g seconds", delay)
+                time.sleep(delay)
+                previous_delay = delay
+            except Exception as error:
+                logging.error(f'Another error occurred: {error}')
+                raise
         
